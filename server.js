@@ -201,6 +201,49 @@ async function restoreAuthFromSupabase() {
 }
 
 let backupTimeout = null;
+
+// Filter essential session files so payload stays tiny (<300KB) and Supabase never times out
+function filterEssentialAuthFiles(fileNames) {
+  const essential = [];
+  const preKeys = [];
+  const sessions = [];
+
+  for (const name of fileNames) {
+    if (name.includes('broadcast')) continue; // Skip broadcast spam
+    if (name === 'creds.json' || name.startsWith('app-state-sync-')) {
+      essential.push(name);
+    } else if (name.startsWith('pre-key-') && name.endsWith('.json')) {
+      const num = parseInt(name.replace('pre-key-', '').replace('.json', ''), 10);
+      preKeys.push({ name, num: isNaN(num) ? 0 : num });
+    } else if (name.startsWith('session-') || name.startsWith('sender-key-')) {
+      sessions.push(name);
+    }
+  }
+
+  // Keep only the most recent 80 pre-keys
+  preKeys.sort((a, b) => b.num - a.num);
+  const keptPreKeys = preKeys.slice(0, 80).map((p) => p.name);
+
+  // Prune obsolete older pre-keys from disk to keep folder tidy
+  const obsoletePreKeys = preKeys.slice(80).map((p) => p.name);
+  for (const oldFile of obsoletePreKeys) {
+    try {
+      fs.unlinkSync(path.join(AUTH_DIR, oldFile));
+    } catch {}
+  }
+
+  // Prune obsolete broadcast status files from disk
+  for (const name of fileNames) {
+    if (name.includes('broadcast')) {
+      try {
+        fs.unlinkSync(path.join(AUTH_DIR, name));
+      } catch {}
+    }
+  }
+
+  return [...essential, ...keptPreKeys, ...sessions];
+}
+
 function triggerAuthBackupToSupabase(immediate = false) {
   if (backupTimeout) clearTimeout(backupTimeout);
 
@@ -219,8 +262,10 @@ function triggerAuthBackupToSupabase(immediate = false) {
         return;
       }
 
-      const fileNames = await fs.promises.readdir(AUTH_DIR);
-      if (fileNames.length === 0) return;
+      const allFiles = await fs.promises.readdir(AUTH_DIR);
+      if (allFiles.length === 0) return;
+
+      const fileNames = filterEssentialAuthFiles(allFiles);
       const bundle = {};
       await Promise.all(
         fileNames.map(async (file) => {
@@ -238,12 +283,13 @@ function triggerAuthBackupToSupabase(immediate = false) {
           } catch {}
         })
       );
+
       await supabase.from('whatsapp_sessions').upsert({
         session_id: 'shivagro_bot',
         data: bundle,
         updated_at: new Date().toISOString(),
       });
-      console.log(`[WA Auth] ☁️ WhatsApp session permanently saved to Supabase Cloud (${Object.keys(bundle).length} files for ${creds.me.name || creds.me.id}).`);
+      console.log(`[WA Auth] ☁️ WhatsApp session permanently saved to Supabase Cloud (${Object.keys(bundle).length} essential files for ${creds.me.name || creds.me.id}).`);
     } catch (err) {
       console.warn('[WA Auth] Supabase backup notice:', err.message);
     }
@@ -384,28 +430,20 @@ async function connectToWhatsApp(options = {}) {
         latestQR = null;
         latestQrDataUrl = null;
         const statusCode = lastDisconnect?.error?.output?.statusCode;
-        const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+        const errorMsg = lastDisconnect?.error?.message || 'Unknown';
 
-        console.log(`[WA] ⚠️ Connection closed. Code: ${statusCode} (Reason: ${lastDisconnect?.error?.message || 'Unknown'})`);
+        console.log(`[WA] ⚠️ Connection closed. Code: ${statusCode} (Reason: ${errorMsg})`);
 
-        if (isLoggedOut) {
-          connectionStatus = 'logged_out';
-          console.log(`[WA] ⚠️ WhatsApp explicitly logged out from phone. Cleaning session...`);
-          try {
-            if (fs.existsSync(AUTH_DIR)) {
-              fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-            }
-            await supabase.from('whatsapp_sessions').delete().eq('session_id', 'shivagro_bot');
-          } catch {}
-          reconnectAttempts = 0;
-          reconnectTimer = setTimeout(() => connectToWhatsApp({ forceClean: true }), 1500);
-        } else {
-          connectionStatus = 'disconnected';
-          reconnectAttempts++;
-          const delay = Math.min(3000 * Math.pow(1.2, Math.min(reconnectAttempts, 8)), 20000);
-          console.log(`[WA] 🔄 Retrying connection using saved Supabase session in ${(delay / 1000).toFixed(1)}s (Attempt ${reconnectAttempts})...`);
-          reconnectTimer = setTimeout(() => connectToWhatsApp(), delay);
-        }
+        // IMPORTANT: NEVER auto-wipe the session on temporary 401 or network drop.
+        // Sessions must ONLY be wiped if the user explicitly clicks "Reset Session".
+        connectionStatus = 'disconnected';
+        reconnectAttempts++;
+
+        const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+        const delay = isRestartRequired ? 1200 : Math.min(2500 * Math.pow(1.2, Math.min(reconnectAttempts, 6)), 15000);
+
+        console.log(`[WA] 🔄 Retrying connection using saved persistent session in ${(delay / 1000).toFixed(1)}s (Attempt ${reconnectAttempts})...`);
+        reconnectTimer = setTimeout(() => connectToWhatsApp(), delay);
       }
     });
   } catch (initErr) {
@@ -1095,9 +1133,18 @@ app.get('/', (req, res) => {
 
 /** Ping / Keep-alive route */
 app.get('/ping', (req, res) => {
+  const now = new Date();
+  const utc = now.getTime() + now.getTimezoneOffset() * 60000;
+  const ist = new Date(utc + 3600000 * 5.5);
+  const hour = ist.getHours();
+  const inShopHours = hour >= 7 && hour <= 21;
+
   res.json({
     pong: true,
-    timestamp: new Date().toISOString(),
+    timestamp: now.toISOString(),
+    istTime: ist.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: true }),
+    shopHours: '07:00 AM - 09:59 PM IST',
+    inShopHours,
     status: connectionStatus,
     connected: isConnected,
     userPhone: connectedUserPhone,
@@ -1899,8 +1946,22 @@ app.post('/send', async (req, res) => {
   }
 });
 
-// ─── Continuous Self-Ping Keep-Alive (Prevents Cloud Free Tiers from sleeping) ──
+// Helper: Check if current time is within Shop Hours (7:00 AM to 09:59 PM IST)
+function isShopHours() {
+  const now = new Date();
+  const utc = now.getTime() + now.getTimezoneOffset() * 60000;
+  const ist = new Date(utc + 3600000 * 5.5);
+  const hour = ist.getHours();
+  return hour >= 7 && hour <= 21; // 07:00 AM to 09:59 PM IST
+}
+
+// ─── Continuous Self-Ping Keep-Alive (Only runs 7 AM to 8 PM IST to prevent sleep during shop hours) ──
 setInterval(() => {
+  if (!isShopHours()) {
+    // Outside 7:00 AM - 8:00 PM IST: skip ping so cloud server can automatically sleep and conserve free hours!
+    return;
+  }
+
   const pingUrl =
     process.env.RENDER_EXTERNAL_URL ||
     process.env.SERVER_URL ||
